@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for delayed SD statistics on %i
+PartOf=%p.service
+
+[Timer]
+OnActiveSec=30s
+AccuracySec=1s
+# Re-arm through PathExists only while the request is still pending.
+RemainAfterElapse=no
