@@ -72,19 +72,27 @@ def _read_sd(sysfs, partition):
 
 def read_root_storage(sysfs=Path("/sys")):
     """Return one sample, omitting only metrics that could not be read."""
+    # Custom Docker/Podman images may omit the project's container flag.
+    if os.path.isfile("/.dockerenv") or os.path.isfile("/run/.containerenv"):
+        return {}
+
+    # A virtual root (e.g. overlayfs) can be read-only independently of its host.
+    # Require the mounted device number to match a kernel block device first.
+    try:
+        device = os.stat("/").st_dev
+        dev_id = "{}:{}".format(os.major(device), os.minor(device))
+        partition = (sysfs / "dev/block" / dev_id).resolve(strict=True)
+        if (partition / "dev").read_text(encoding="ascii").strip() != dev_id:
+            return {}
+    except (OSError, RuntimeError, UnicodeError):
+        return {}
+
     readings = {}
     try:
         read_only = os.statvfs("/").f_flag & os.ST_RDONLY
         readings["root_read_only"] = "ON" if read_only else "OFF"
     except OSError:
         pass
-
-    try:
-        device = os.stat("/").st_dev
-        dev_id = "{}:{}".format(os.major(device), os.minor(device))
-        partition = (sysfs / "dev/block" / dev_id).resolve(strict=True)
-    except (OSError, RuntimeError):
-        return readings
 
     readings.update(_read_ext4(sysfs / "fs/ext4" / partition.name))
     readings.update(_read_sd(sysfs, partition))

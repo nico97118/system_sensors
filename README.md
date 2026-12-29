@@ -84,10 +84,12 @@ sensors:
   root_storage: true
 ```
 
-The service samples `/` at the regular update interval. It uses the mounted
-device's major and minor numbers to find the partition in `/sys/dev/block`.
-No device names, write probes or extra packages are needed. The supplied Docker
-image skips these checks because its root mount belongs to the container.
+The service checks the device number of `/` against the block device in
+`/sys/dev/block` on each poll. If the link is missing or the numbers differ,
+it skips all root metrics, including the read-only flag. This prevents a
+read-only overlay from triggering a host alert. Run the collector directly on
+the host. The supplied Docker image and containers identified by `/.dockerenv`
+or `/run/.containerenv` skip these checks.
 
 Home Assistant discovers each supported entity on the existing host device.
 The JSON keys on `system-sensors/sensor/<devicename>/state` are:
@@ -117,6 +119,12 @@ I/O error logged by the kernel.
   becomes unavailable until it can be read again. Discovery messages are
   retained, so an entity discovered earlier can remain unavailable after
   disabling the option or changing hardware.
+- If sampling fails, the service logs the error and retries at the next poll.
+  Home Assistant marks the storage entities unavailable after three update
+  intervals without a state message (180 seconds at the default interval),
+  even if MQTT stays connected. Existing sensors keep their availability settings.
+- If the MQTT client rejects a storage discovery message, the collector retries
+  it the next time it can read that metric.
 
 ### Testing root storage
 

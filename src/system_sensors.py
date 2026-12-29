@@ -3,6 +3,8 @@
 from os import error, path
 import sys
 import json
+import logging
+import math
 import time
 import yaml
 import signal
@@ -17,7 +19,8 @@ from root_storage import read_root_storage
 
 
 mqttClient = None
-global poll_interval
+DEFAULT_POLL_INTERVAL = 60
+poll_interval = DEFAULT_POLL_INTERVAL
 devicename = None
 settings = {}
 external_drives = []
@@ -43,9 +46,17 @@ class Job(threading.Thread):
         self.stopped.set()
         self.join()
 
+    def run_once(self):
+        try:
+            self.execute(*self.args, **self.kwargs)
+        except ProgramKilled:
+            raise
+        except Exception:
+            logging.exception("Sensor update failed. Retrying at the next poll.")
+
     def run(self):
         while not self.stopped.wait(self.interval.total_seconds()):
-            self.execute(*self.args, **self.kwargs)
+            self.run_once()
 
 
 
@@ -65,8 +76,7 @@ def update_sensors():
         readings = read_root_storage()
         for sensor in readings:
             if sensor not in discovered_storage:
-                publish_config(mqttClient, sensor, root_storage_sensors[sensor])
-                discovered_storage.add(sensor)
+                publish_storage_config(mqttClient, sensor)
         payload.update(readings)
 
     mqttClient.publish(
@@ -113,6 +123,7 @@ def publish_config(client, sensor, attr):
         config["default_entity_id"] = f"{domain}.{devicename}_{domain}_{sensor}"
         config["value_template"] = "{{ value_json.get('" + sensor + "') }}"
         config["availability_mode"] = "all"
+        config["expire_after"] = max(1, math.ceil(3 * poll_interval))
         config["availability"] = [
             {"topic": config.pop("availability_topic")},
             {
@@ -121,12 +132,22 @@ def publish_config(client, sensor, attr):
             },
         ]
 
-    client.publish(
+    return client.publish(
         topic=f'homeassistant/{domain}/{devicename}/{sensor}/config',
         payload=json.dumps(config),
         qos=1,
         retain=True,
     )
+
+
+def publish_storage_config(client, sensor):
+    # A rejected retained message must be retried on the next valid sample.
+    result = publish_config(client, sensor, root_storage_sensors[sensor])
+    if result.rc == mqtt.MQTT_ERR_SUCCESS:
+        discovered_storage.add(sensor)
+    else:
+        discovered_storage.discard(sensor)
+        logging.warning("MQTT rejected discovery for %s (rc=%s). Will retry.", sensor, result.rc)
 
 
 def send_config_message(mqttClient):
@@ -136,7 +157,7 @@ def send_config_message(mqttClient):
         if sensor in external_drives or settings['sensors'][sensor]:
             publish_config(mqttClient, sensor, attr)
     for sensor in discovered_storage.copy():
-        publish_config(mqttClient, sensor, root_storage_sensors[sensor])
+        publish_storage_config(mqttClient, sensor)
 
     mqttClient.publish(f'system-sensors/sensor/{devicename}/availability', 'online', retain=True)
 
@@ -149,7 +170,7 @@ def _parser():
 def set_defaults(settings):
     global poll_interval
     set_default_timezone(pytz.timezone(settings['timezone']))
-    poll_interval = settings['update_interval'] if 'update_interval' in settings else 60
+    poll_interval = settings.get('update_interval', DEFAULT_POLL_INTERVAL)
     if 'port' not in settings['mqtt']:
         settings['mqtt']['port'] = 1883
     if 'sensors' not in settings:
@@ -339,13 +360,8 @@ if __name__ == '__main__':
     except Exception as e:
         write_message_to_console('Error while attempting to send config to MQTT host: ' + str(e))
         exit()
-    try:
-        update_sensors()
-    except Exception as e:
-        write_message_to_console('Error while attempting to perform inital sensor update: ' + str(e))
-        exit()
-
     job = Job(interval=dt.timedelta(seconds=poll_interval), execute=update_sensors)
+    job.run_once()
     job.start()
 
     mqttClient.loop_start()

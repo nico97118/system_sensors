@@ -23,6 +23,10 @@ class RootStorageTest(unittest.TestCase):
         self.ext4 = self.sysfs / "fs/ext4/mmcblk1p3"
         self.stats = self.sysfs / "kernel/debug/mmc2/err_stats"
         self.mount = Mock(f_flag=0)
+        # Ignore the runner's own container markers when simulating a host.
+        markers = patch("root_storage.os.path.isfile", return_value=False)
+        self.addCleanup(markers.stop)
+        self.marker = markers.start()
         statvfs = patch("root_storage.os.statvfs", return_value=self.mount)
         self.addCleanup(statvfs.stop)
         statvfs.start()
@@ -34,6 +38,7 @@ class RootStorageTest(unittest.TestCase):
         part = self.sysfs / "devices" / path
         part.mkdir(parents=True)
         (part / "partition").write_text("3\n")
+        (part / "dev").write_text(self.link.name + "\n")
         self.link.symlink_to(part)
 
     def sd_root(self):
@@ -117,10 +122,32 @@ class RootStorageTest(unittest.TestCase):
         with patch.object(Path, "exists", side_effect=PermissionError):
             self.assertEqual(self.sample(), {"root_read_only": "OFF"})
 
-    def test_no_block_device_or_mount_flags(self):
-        self.assertEqual(self.sample(), {"root_read_only": "OFF"})
+    def test_container_markers_override_a_visible_host_block_device(self):
+        self.sd_root()
+        self.mount.f_flag = os.ST_RDONLY
+        for marker in ("/.dockerenv", "/run/.containerenv"):
+            with self.subTest(marker=marker):
+                self.marker.side_effect = lambda name: name == marker
+                self.assertEqual(self.sample(), {})
+
+    def test_unidentified_read_only_mount_is_not_a_host_disk(self):
+        self.mount.f_flag = os.ST_RDONLY
+        self.assertEqual(self.sample(), {})
+        self.link.symlink_to(self.sysfs / "devices/missing")
+        self.assertEqual(self.sample(), {})
+
+    def test_mismatched_sysfs_device_is_not_reported(self):
+        self.sd_root()
+        (self.link / "dev").write_text("8:99\n")
+        self.assertEqual(self.sample(), {})
+
+    def test_unreadable_mount_flags_preserve_identified_filesystem_counters(self):
+        self.partition("block/sda/sda3")
+        ext4 = self.sysfs / "fs/ext4/sda3"
+        ext4.mkdir(parents=True)
+        (ext4 / "errors_count").write_text("1")
         with patch("root_storage.os.statvfs", side_effect=OSError):
-            self.assertEqual(self.sample(), {})
+            self.assertEqual(self.sample(), {"root_ext4_errors": 1})
 
 
 if __name__ == "__main__":

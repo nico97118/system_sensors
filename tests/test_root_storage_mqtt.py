@@ -18,6 +18,7 @@ with patch("builtins.open", mock_open(read_data='ID=debian\nNAME=Linux\n')):
 class StorageMQTTTest(unittest.TestCase):
     def setUp(self):
         self.client = Mock()
+        self.client.publish.return_value.rc = app.mqtt.MQTT_ERR_SUCCESS
         self.display = app.sensors["display"]
         self.config = {"sensors": {"disk_use": True, "power_status": True}}
         # End the registry with a binary sensor to catch state topic regressions.
@@ -28,6 +29,7 @@ class StorageMQTTTest(unittest.TestCase):
         globals_patch = patch.multiple(
             app, sensors=sensors, settings=self.config, discovered_storage=set(),
             mqttClient=self.client, devicename="pi", deviceNameDisplay="Pi",
+            poll_interval=60,
             deviceManufacturer="Test", deviceModel="Pi 4", isDockerized=False, create=True,
         )
         self.addCleanup(globals_patch.stop)
@@ -141,6 +143,85 @@ class StorageMQTTTest(unittest.TestCase):
         self.client.reset_mock()
         app.send_config_message(self.client)
         self.assertEqual(len(self.discoveries()), 4)
+
+    def test_expiry_tracks_the_poll_interval_only_for_storage(self):
+        for interval, expiry in ((60, 180), (15, 45), (2.5, 8)):
+            with self.subTest(interval=interval):
+                self.client.reset_mock()
+                app.discovered_storage.clear()
+                app.settings = app.set_defaults({
+                    "mqtt": {}, "timezone": "UTC", "update_interval": interval,
+                    "sensors": {"root_storage": True},
+                })
+                self.collect.return_value = {"root_read_only": "OFF", "root_ext4_errors": 0}
+                app.send_config_message(self.client)
+                app.update_sensors()
+                configs = self.discoveries()
+                self.assertEqual(len(configs), 4)
+                for topic, config in configs.items():
+                    if "/root_" in topic:
+                        self.assertEqual(config["expire_after"], expiry)
+                    else:
+                        self.assertNotIn("expire_after", config)
+                self.assertFalse(self.messages()[-1]["retain"])
+
+    def test_shutdown_signal_during_initial_sample_is_not_retried(self):
+        job = app.Job(app.dt.timedelta(seconds=60), Mock(side_effect=app.ProgramKilled))
+        with self.assertRaises(app.ProgramKilled):
+            job.run_once()
+
+    def test_polling_recovers_after_a_failed_sample(self):
+        self.config["sensors"]["root_storage"] = True
+        self.collect.return_value = {"root_read_only": "ON"}
+        reading = Mock(side_effect=[OSError("I/O error"), 18.5])
+        app.sensors["disk_use"]["function"] = reading
+        job = app.Job(app.dt.timedelta(seconds=60), app.update_sensors)
+        # Drive two ticks synchronously, then request shutdown.
+        job.stopped.wait = Mock(side_effect=[False, False, True])
+        with self.assertLogs(level="ERROR"):
+            job.run()
+        self.assertEqual(reading.call_count, 2)
+        self.collect.assert_called_once_with()
+        self.assertEqual(self.state()["root_read_only"], "ON")
+        self.assertEqual(self.state()["disk_use"], "18.5")
+        self.assertEqual(len([m for m in self.messages() if not m["retain"]]), 1)
+
+    def test_rejected_discovery_is_retried_without_republishing_other_entities(self):
+        self.config["sensors"]["root_storage"] = True
+        self.collect.return_value = {"root_read_only": "OFF", "root_ext4_errors": 0}
+        rejected = "homeassistant/binary_sensor/pi/root_read_only/config"
+
+        def publish(topic, **kwargs):
+            rc = app.mqtt.MQTT_ERR_QUEUE_SIZE if topic == rejected else app.mqtt.MQTT_ERR_SUCCESS
+            return Mock(rc=rc)
+
+        self.client.publish.side_effect = publish
+        with self.assertLogs(level="WARNING"):
+            app.update_sensors()
+        self.assertEqual(self.state()["disk_use"], "17.5")
+        self.assertNotIn("root_read_only", app.discovered_storage)
+        self.assertIn("root_ext4_errors", app.discovered_storage)
+        self.client.publish.side_effect = None
+        self.client.reset_mock()
+        app.update_sensors()
+        self.assertEqual(list(self.discoveries()), [rejected])
+        self.assertTrue(self.messages()[0]["retain"])
+        self.assertEqual(self.messages()[0]["qos"], 1)
+        self.client.reset_mock()
+        app.update_sensors()
+        self.assertFalse(self.discoveries())
+
+    def test_rejected_rediscovery_on_ha_birth_is_retried_next_poll(self):
+        self.config["sensors"]["root_storage"] = True
+        self.collect.return_value = {"root_ext4_errors": 0}
+        app.update_sensors()
+        self.client.publish.return_value.rc = app.mqtt.MQTT_ERR_QUEUE_SIZE
+        with self.assertLogs(level="WARNING"):
+            app.on_message(self.client, None, Mock(payload=b"online"))
+        self.client.reset_mock()
+        self.client.publish.return_value.rc = app.mqtt.MQTT_ERR_SUCCESS
+        app.update_sensors()
+        self.assertEqual(list(self.discoveries()), ["homeassistant/sensor/pi/root_ext4_errors/config"])
 
     def test_container_does_not_report_its_own_root(self):
         self.config["sensors"]["root_storage"] = True
