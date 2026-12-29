@@ -1,12 +1,15 @@
 """Read Linux root mount, ext4 and SD host counters without probing the medium."""
 
 import fcntl
+import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 
 
 _MAX_SD_STATS_BYTES = 8192
+_logger = logging.getLogger(__name__)
+_unavailable_sd_host = None
 
 
 def _counter(path):
@@ -68,6 +71,7 @@ def _read_sd_stats(path):
 
 
 def _read_sd(sysfs, partition):
+    global _unavailable_sd_host
     # /.../mmc_host/mmcN/mmcN:XXXX/block/mmcblkN[/mmcblkNpX]
     try:
         disk = partition.parent if (partition / "partition").exists() else partition
@@ -77,9 +81,14 @@ def _read_sd(sysfs, partition):
             return {}
         if (card / "type").read_text(encoding="ascii").strip() != "SD":
             return {}
-        lines = _read_sd_stats(sysfs / "kernel/debug" / host.name / "err_stats")
     except (OSError, UnicodeError):
         return {}
+
+    stats = sysfs / "kernel/debug" / host.name / "err_stats"
+    try:
+        lines = _read_sd_stats(stats)
+    except (OSError, UnicodeError):
+        lines = ""
 
     # Some kernels omit the controller and command queue timeout counters.
     # Require command and data values in each group; never assume a missing zero.
@@ -99,6 +108,16 @@ def _read_sd(sysfs, partition):
                 and any(label.startswith("data ") for label in values)
                 and all(n >= 0 for n in values.values())):
             readings[key] = sum(values.values())
+
+    if readings:
+        _unavailable_sd_host = None
+    elif _unavailable_sd_host != host.name:
+        _unavailable_sd_host = host.name
+        _logger.warning(
+            "SD counters unavailable for %s. Check kernel support and the read-only "
+            "OpenFile= descriptor named sdstats, then restart the service once the file is available.",
+            stats,
+        )
     return readings
 
 

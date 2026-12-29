@@ -187,8 +187,17 @@ the read-only mode and the path against the current root controller. It reads
 from offset zero on every poll. A missing or mismatched descriptor leaves
 the other root and ext4 readings available. With
 [`graceful`](https://manpages.debian.org/trixie/systemd/systemd.service.5.en.html#OpenFile=),
-the service can start if the file is absent. Restart it once the file is
-available to receive a new descriptor.
+the service can start if the file is absent. If the root device is an SD card
+and neither counter is available, the collector logs one warning per outage
+with the expected path. Check the kernel file and restart the service once
+it is available so systemd can pass a new descriptor.
+
+### Display permissions
+
+The collector ignores `display_on` and `display_off` when the display sensor
+is disabled. If enabled, a failed `vcgencmd` command logs a warning and leaves
+MQTT running. If the display status cannot be read, the collector reports
+`Unknown` for the display and continues publishing the other sensors.
 
 ### Starting and checking the service
 

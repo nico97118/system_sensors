@@ -2,10 +2,11 @@
 
 import io
 import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import yaml
 
@@ -239,6 +240,45 @@ class StorageMQTTTest(unittest.TestCase):
         self.collect.assert_not_called()
         self.assertFalse(self.discoveries())
         self.assertEqual(self.state()["disk_use"], "17.5")
+
+    def test_disabled_display_ignores_both_commands(self):
+        self.config["sensors"]["display"] = False
+        with patch("subprocess.check_output") as command:
+            for payload in (b"display_on", b"display_off"):
+                app.on_message(self.client, None, Mock(payload=payload))
+            command.assert_not_called()
+        self.client.publish.assert_not_called()
+
+    def test_display_failures_do_not_interrupt_mqtt_or_the_next_sample(self):
+        self.config["sensors"]["display"] = True
+        app.sensors["display"] = self.display
+        errors = (PermissionError(), subprocess.CalledProcessError(255, "vcgencmd"))
+        for payload, error in zip((b"display_on", b"display_off"), errors):
+            with self.subTest(payload=payload), patch("subprocess.check_output", side_effect=error) as command:
+                self.client.reset_mock()
+                with self.assertLogs(level="WARNING"):
+                    app.on_message(self.client, None, Mock(payload=payload))
+                command.assert_called_once()
+                self.client.publish.assert_not_called()
+                with patch.dict(app.OS_DATA, ID="raspbian"), self.assertLogs(level="WARNING"):
+                    app.update_sensors()
+                self.assertEqual(self.state()["disk_use"], "17.5")
+                self.assertEqual(self.state()["display"], "Unknown")
+
+    def test_enabled_display_refreshes_state_after_each_command(self):
+        self.config["sensors"]["display"] = True
+        app.sensors["display"] = self.display
+        for payload, power in ((b"display_on", "1"), (b"display_off", "0")):
+            with self.subTest(payload=payload), patch.dict(app.OS_DATA, ID="raspbian"):
+                self.client.reset_mock()
+                reply = f"display_power={power}\n".encode()
+                with patch("subprocess.check_output", side_effect=[b"", reply]) as command:
+                    app.on_message(self.client, None, Mock(payload=payload))
+                self.assertEqual(command.call_args_list, [
+                    call([app.vcgencmd, "display_power", power]),
+                    call([app.vcgencmd, "display_power"]),
+                ])
+                self.assertEqual(self.state()["display"], power)
 
     def test_external_drive_and_display_keep_their_discovery_and_state(self):
         self.config["sensors"]["display"] = True

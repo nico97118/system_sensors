@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import logging
 import re
 import time
 import pytz
@@ -157,12 +158,15 @@ def get_fan_speed():
 
 # display power method depending on system distro
 def get_display_status():
-    if "rasp" in OS_DATA["ID"]:
-        reading = subprocess.check_output([vcgencmd, "display_power"]).decode("UTF-8")
-        display_state = str(re.findall("^display_power=(?P<display_state>[01]{1})$", reading)[0])
-    else:
-        display_state = "Unknown"
-    return display_state
+    if "rasp" not in OS_DATA["ID"]:
+        return "Unknown"
+    try:
+        reading = subprocess.check_output([vcgencmd, "display_power"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        logging.warning("Could not read display power: %s", exc)
+        return "Unknown"
+    match = re.fullmatch(rb"display_power=([01])", reading.strip())
+    return match.group(1).decode("ascii") if match else "Unknown"
 
 # Replaced with psutil method - does this not work fine?
 def get_clock_speed():

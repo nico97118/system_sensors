@@ -14,6 +14,12 @@ from root_storage import read_root_storage
 
 class RootStorageTest(unittest.TestCase):
     def setUp(self):
+        host = patch("root_storage._unavailable_sd_host", None)
+        host.start()
+        self.addCleanup(host.stop)
+        warning = patch("root_storage._logger.warning")
+        self.warning = warning.start()
+        self.addCleanup(warning.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.sysfs = Path(tmp.name)
@@ -180,6 +186,37 @@ class RootStorageTest(unittest.TestCase):
         (self.ext4 / "lifetime_write_kbytes").write_text("invalid")
         self.stats.write_text("# Command CRC Errors Occurred: 1\n# Data CRC Errors Occurred: ?\n")
         self.assertEqual(self.sample(), {"root_read_only": "OFF", "root_ext4_errors": 3})
+
+    def test_missing_sd_stats_warn_once_until_recovery(self):
+        self.sd_root()
+        original = self.stats.read_bytes()
+        self.stats.unlink()
+        with patch.dict(os.environ, {"LISTEN_FDNAMES": ""}):
+            for _ in range(3):
+                self.assertEqual(self.sample(), {"root_read_only": "OFF"})
+            self.warning.assert_called_once()
+            template, path = self.warning.call_args[0]
+            message = template % path
+            self.assertIn(str(self.stats), message)
+            self.assertIn("sdstats", message)
+            self.assertIn("restart", message)
+            self.stats.write_bytes(original)
+            self.assertEqual(self.sample()["root_sd_crc_errors"], 7)
+            with self.deny_stats_path():
+                self.sample()
+                self.sample()
+            self.assertEqual(self.warning.call_count, 2)
+
+    def test_openfile_and_non_sd_roots_do_not_warn(self):
+        self.sd_root()
+        with self.openfile(), self.deny_stats_path():
+            self.assertEqual(self.sample()["root_sd_timeouts"], 5)
+            (self.card / "type").write_text("MMC\n")
+            self.assertEqual(self.sample(), {"root_read_only": "OFF"})
+            self.link.unlink()
+            self.partition("block/sda/sda3")
+            self.assertEqual(self.sample(), {"root_read_only": "OFF"})
+            self.warning.assert_not_called()
 
     def test_unreadable_debugfs_preserves_ext4(self):
         self.sd_root()

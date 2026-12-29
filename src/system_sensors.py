@@ -269,14 +269,17 @@ def on_connect(client, userdata, flags, reason_code='', properties=''):
         write_message_to_console('Connection failed')
 
 def on_message(client, userdata, message):
-    print (f'Message received: {message.payload.decode()}'  )
-    if message.payload.decode() == 'online':
+    payload = message.payload.decode()
+    print(f'Message received: {payload}')
+    if payload == 'online':
         send_config_message(client)
-    elif message.payload.decode() == "display_on":
-        reading = subprocess.check_output([vcgencmd, "display_power", "1"]).decode("UTF-8")
-        update_sensors()
-    elif message.payload.decode() == "display_off":
-        reading = subprocess.check_output([vcgencmd, "display_power", "0"]).decode("UTF-8")
+    elif payload in ("display_on", "display_off") and settings["sensors"].get("display"):
+        power = "1" if payload == "display_on" else "0"
+        try:
+            subprocess.check_output([vcgencmd, "display_power", power])
+        except (OSError, subprocess.SubprocessError) as exc:
+            logging.warning("Display command %s failed: %s", payload, exc)
+            return
         update_sensors()
 
 
