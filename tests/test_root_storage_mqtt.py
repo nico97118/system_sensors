@@ -1,17 +1,26 @@
-"""Exercise the publisher without connecting to a broker or reading host sensors."""
+"""Test MQTT publishing with simulated samples and no broker connection."""
 
+import io
 import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, mock_open, patch
+from unittest.mock import Mock, patch
 
 import yaml
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
-# sensors.py reads /etc/os-release at import time, also on non-Linux test hosts.
-with patch("builtins.open", mock_open(read_data='ID=debian\nNAME=Linux\n')):
+
+
+# Only substitute the OS identity. psutil needs real /proc files on Linux.
+def _open_for_import(file, *args, **kwargs):
+    if file in ("/etc/os-release", "/app/host/os-release"):
+        return io.StringIO('ID=debian\nNAME=Linux\n')
+    return io.open(file, *args, **kwargs)
+
+
+with patch("builtins.open", _open_for_import):
     import system_sensors as app
 
 
