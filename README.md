@@ -132,13 +132,12 @@ python3 -m unittest discover -s tests -v
 The tests use simulated kernel files, real file descriptors and a mock MQTT
 client. They do not require a running systemd instance or access to debugfs.
 
-To exercise the optional recovery units with systemd as PID 1, run
-`sudo sh tests/systemd_sd_recovery.sh` **only in a disposable Debian VM**
-with systemd 253+ and Python 3 installed. The script installs temporary units
-under `/run`, reloads the manager, and cleans up on exit. It simulates a
-restricted kernel directory and shortens the timer to three seconds. It checks
-the process IDs and readings for immediate, delayed and permanently absent
-files, plus an unusable descriptor after the single retry.
+To test the optional startup wait, run `sudo sh tests/systemd_sd_startup.sh`
+**only in a disposable Debian VM** with systemd 253+ as PID 1, GNU coreutils
+and Python 3 installed. The script uses a restricted test directory and the
+example unit's real ten-second timeout. It checks files present at startup,
+created during the wait and missing throughout. It creates temporary units
+under `/run`, reloads systemd and removes the fixtures on exit.
 
 ## Dedicated systemd service
 
@@ -180,12 +179,15 @@ readlink -f "/sys/dev/block/$(findmnt -rn -o MAJ:MIN --target /)"
 
 For a path ending in `mmc_host/mmc2/mmc2:1234/block/mmcblk1/mmcblk1p3`, use
 `mmc2` (the component after `mmc_host`). Check that the card's `type` file
-under `mmc2:1234/` says `SD`. Uncomment the installed unit's `OpenFile=` line
-and adjust the controller, or add a drop-in with
-`sudo systemctl edit system_sensors.service`:
+under `mmc2:1234/` says `SD`. For a restricted SD controller, uncomment the
+`ExecStartPre=` and `OpenFile=` lines together and set the same controller
+in both paths. Leave both commented out on other drives to start immediately.
+For an existing service with `OpenFile=` already configured, add just the
+`ExecStartPre=` line in a drop-in (`sudo systemctl edit system_sensors.service`).
 
 ```ini
 [Service]
+ExecStartPre=-!/usr/bin/timeout 10s /bin/sh -c 'until [ -e /sys/kernel/debug/mmc2/err_stats ]; do /usr/bin/sleep 0.25; done'
 OpenFile=/sys/kernel/debug/mmc2/err_stats:sdstats:read-only,graceful
 ```
 
@@ -198,58 +200,32 @@ the other root and ext4 readings available. With
 the collector starts even if the file is absent. It keeps publishing the other
 sensors and logs one warning per outage when both SD readings are missing.
 
-### Late SD statistics at boot
+### Late SD statistics at startup
 
-Every poll tries to open `/sys/kernel/debug/mmcN/err_stats` first. If the file
-becomes readable by the service account, the **next poll** picks it up and
-publishes the counters automatically. This works without additional units.
+The optional [`ExecStartPre=`](https://manpages.debian.org/trixie/systemd/systemd.service.5.en.html#ExecStartPre=)
+check runs on each service start. It checks the path every 250 ms, for at most
+10 seconds. Only the check runs as root (`!`) to traverse restricted debugfs.
+The unit's capability limit and filesystem protections still apply. The
+`-` prefix allows startup to continue when [GNU timeout](https://manpages.debian.org/trixie/coreutils/timeout.1.en.html)
+expires or the check fails. The Python collector runs as `system-sensors`.
 
-With restricted debugfs, the account cannot traverse the directory even
-after the file appears. systemd only passes `sdstats` when it starts the
-process. The optional [recovery units](contrib/systemd/) let systemd retry once
-per boot. Other metrics continue to update while it waits.
-
-| At startup | What happens |
+| Kernel file | Collector behaviour |
 | --- | --- |
-| The file is ready | The first poll reads it. The timer stays inactive. |
-| The file appears later | While access is pending, systemd checks the path every 30 seconds. Once present, systemd restarts only the running collector to pass a new descriptor. MQTT reconnects briefly. |
-| The file never appears | The collector keeps its PID. Checks continue without restarting it. Only SD metrics are omitted. |
+| Present at startup | The check returns immediately. The first sample includes the available SD counters. |
+| Appears during the wait | The check ends early. systemd passes the descriptor to the collector on its first start. |
+| Still missing after 10 seconds | The collector starts and publishes all other metrics. The missing SD counters do not trigger a restart. |
 
-When the root is on SD and both access methods fail, the collector creates
-a marker in its private directory under `/run`. A [path unit](https://manpages.debian.org/trixie/systemd/systemd.path.5.en.html)
-watches that marker and starts a [timer](https://manpages.debian.org/trixie/systemd/systemd.timer.5.en.html).
-A successful direct read clears the request. The system manager checks the
-kernel path. Only the helper can request a restart. It stays active after
-its one attempt (`RemainAfterExit=yes`), preventing a loop if access still
-fails. [`try-restart`](https://manpages.debian.org/trixie/systemd/systemctl.1.en.html#try-restart)
-leaves a stopped collector alone.
+The wait precedes the MQTT connection. It can delay **all** metrics by up to
+ten seconds. The collector tries the file path on
+each poll. If the account can read a late file, the next poll picks it up.
+On restricted debugfs the running process cannot acquire a missing descriptor.
+If the file appears after the timeout, restart just the collector when convenient
+so systemd can pass the file. Check the expected path and the descriptor name
+in the journal if the counters are still missing.
 
-#### Installing the optional recovery units
-
-Configure the single `OpenFile=` above first. Use the existing service name
-without the `.service` suffix for `name`. Set `host` to the **same controller**
-used in `OpenFile=`. The commands below match the `mmc2` example above. Run from the repository root:
-
-```sh
-name=system_sensors
-host=mmc2
-for kind in path timer service; do
-    sudo install -m 0644 "contrib/systemd/system_sensors@.$kind" "/etc/systemd/system/$name@.$kind"
-done
-sudo install -d -m 0755 "/etc/systemd/system/$name.service.d"
-sudo install -m 0644 contrib/systemd/sd-recovery.conf "/etc/systemd/system/$name.service.d/sd-recovery.conf"
-sudo sed -i "s/@mmc0\.path/@$host.path/" "/etc/systemd/system/$name.service.d/sd-recovery.conf"
-sudo systemctl daemon-reload
-sudo systemctl restart "$name.service"
-```
-
-The main service starts the watcher. The timer and the recovery service
-are triggered on demand. Check them with
-`systemctl status "$name@$host.path" "$name@$host.timer" "$name@$host.service"`.
-An inactive timer is normal when the file was already available. If SD
-readings are still missing after the single retry, check the controller,
-kernel support and descriptor name in the journal. To remove the automatic
-retry, remove only `sd-recovery.conf`, reload systemd and restart the main service.
+To remove the wait, comment out only `ExecStartPre=`, run
+`sudo systemctl daemon-reload` and restart the collector. Keep `OpenFile=`
+to retain read-only access.
 
 ### Display permissions
 

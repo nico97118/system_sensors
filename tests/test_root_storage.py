@@ -187,86 +187,34 @@ class RootStorageTest(unittest.TestCase):
         self.stats.write_text("# Command CRC Errors Occurred: 1\n# Data CRC Errors Occurred: ?\n")
         self.assertEqual(self.sample(), {"root_read_only": "OFF", "root_ext4_errors": 3})
 
-    def enable_recovery(self):
-        directory = self.sysfs / "run"
-        directory.mkdir()
-        env = patch.dict(os.environ, {
-            "SYSTEM_SENSORS_SD_RETRY_DIR": str(directory),
-            "LISTEN_FDNAMES": "",
-        })
-        env.start()
-        self.addCleanup(env.stop)
-        return directory / "sdstats-waiting-mmc2"
-
-    def test_recovery_is_opt_in_and_marker_errors_are_nonfatal(self):
+    def test_stats_ready_at_start_are_read_from_openfile(self):
         self.sd_root()
-        self.enable_recovery()
-        with self.deny_stats_path():
-            with patch.dict(os.environ, {"SYSTEM_SENSORS_SD_RETRY_DIR": ""}):
-                with patch.object(Path, "touch") as touch:
-                    self.sample()
-                    touch.assert_not_called()
-            with patch.object(Path, "touch", side_effect=PermissionError):
-                self.assertEqual(self.sample(), {"root_read_only": "OFF"})
-        self.assertEqual(self.sample()["root_sd_crc_errors"], 7)
-
-    def test_stats_present_at_start_do_not_arm_recovery(self):
-        self.sd_root()
-        marker = self.enable_recovery()
         with self.openfile(), self.deny_stats_path():
             self.assertEqual(self.sample()["root_sd_crc_errors"], 7)
-            self.assertFalse(marker.exists())
         self.warning.assert_not_called()
-
-    def test_late_readable_stats_recover_at_next_poll(self):
-        self.sd_root()
-        marker = self.enable_recovery()
-        original = self.stats.read_bytes()
-        self.stats.unlink()
-        self.assertEqual(self.sample(), {"root_read_only": "OFF"})
-        self.assertTrue(marker.exists())
-        self.stats.write_bytes(original)
-        self.assertEqual(self.sample()["root_sd_crc_errors"], 7)
-        self.assertFalse(marker.exists())
 
     def test_late_restricted_stats_need_a_new_descriptor(self):
         self.sd_root()
-        marker = self.enable_recovery()
         original = self.stats.read_bytes()
         self.stats.unlink()
         with self.deny_stats_path():
             self.sample()
             self.stats.write_bytes(original)
             self.assertEqual(self.sample(), {"root_read_only": "OFF"})
-            self.assertTrue(marker.exists())
             self.warning.assert_called_once()
-            # Simulate the new process: systemd cleans RuntimeDirectory and passes the file.
-            marker.unlink()
+            # Only a new activation supplies the descriptor for this restricted path.
             with self.openfile():
                 self.assertEqual(self.sample()["root_sd_crc_errors"], 7)
-                self.assertFalse(marker.exists())
 
-    def test_permanent_absence_keeps_one_request_and_other_metrics(self):
+    def test_permanent_absence_preserves_other_metrics(self):
         self.sd_root()
-        marker = self.enable_recovery()
         self.stats.unlink()
         self.ext4.mkdir(parents=True)
         (self.ext4 / "errors_count").write_text("1")
-        for _ in range(4):
-            self.assertEqual(self.sample(), {"root_read_only": "OFF", "root_ext4_errors": 1})
-        self.assertEqual(list(marker.parent.iterdir()), [marker])
-        self.warning.assert_called_once()
-
-    def test_malformed_stats_and_non_sd_roots_do_not_arm_recovery(self):
-        self.sd_root()
-        marker = self.enable_recovery()
-        self.stats.write_text("invalid")
-        self.sample()
-        self.assertFalse(marker.exists())
-        self.stats.unlink()
-        (self.card / "type").write_text("MMC\n")
-        self.sample()
-        self.assertFalse(marker.exists())
+        with patch.dict(os.environ, {"LISTEN_FDNAMES": ""}):
+            for _ in range(4):
+                self.assertEqual(self.sample(), {"root_read_only": "OFF", "root_ext4_errors": 1})
+            self.warning.assert_called_once()
 
     def test_missing_sd_stats_warn_once_until_recovery(self):
         self.sd_root()

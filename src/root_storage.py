@@ -44,21 +44,15 @@ def _read_ext4(directory):
 
 def _read_sd_stats(path):
     try:
-        lines = path.read_text(encoding="ascii")
-    except OSError as exc:
+        return path.read_text(encoding="ascii")
+    except OSError:
+        # A system service may have been given just this file via OpenFile=.
         # LISTEN_FDNAMES follows descriptor order, starting at SD_LISTEN_FDS_START.
         names = os.environ.get("LISTEN_FDNAMES", "").split(":")
-        if "sdstats" not in names:
-            if isinstance(exc, (FileNotFoundError, PermissionError)):
-                _mark_sd_wait(path.parent.name, True)
-            raise
         if (os.environ.get("LISTEN_PID") != str(os.getpid())
                 or os.environ.get("LISTEN_FDS") != str(len(names))
                 or names.count("sdstats") != 1):
             raise
-    else:
-        _mark_sd_wait(path.parent.name, False)
-        return lines
 
     fd = 3 + names.index("sdstats")
     # Check the kernel's link without reopening or traversing restricted debugfs.
@@ -74,23 +68,6 @@ def _read_sd_stats(path):
     if len(data) > _MAX_SD_STATS_BYTES:
         return ""  # A truncated set of counters could look like a lower total.
     return data.decode("ascii")
-
-
-def _mark_sd_wait(host, waiting):
-    """Signal an optional systemd path unit without accessing the system bus."""
-    directory = os.environ.get("SYSTEM_SENSORS_SD_RETRY_DIR")
-    if not directory:
-        return
-    marker = Path(directory) / f"sdstats-waiting-{host}"
-    try:
-        if waiting:
-            marker.touch(exist_ok=False)
-        else:
-            marker.unlink()
-    except (FileExistsError, FileNotFoundError):
-        pass  # Keep a pending request stable across polls.
-    except OSError as exc:
-        _logger.warning("Cannot update the SD recovery marker %s: %s", marker, exc)
 
 
 def _read_sd(sysfs, partition):

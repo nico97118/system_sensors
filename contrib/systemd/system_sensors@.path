@@ -1,7 +1,0 @@
-[Unit]
-Description=Watch for a missing SD statistics descriptor on %i
-PartOf=%p.service
-
-[Path]
-PathExists=/run/%p/sdstats-waiting-%i
-Unit=%p@%i.timer

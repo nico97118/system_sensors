@@ -14,7 +14,9 @@ PrivateTmp=yes
 UMask=0077
 
 LoadCredential=settings.yaml:/etc/system-sensors/settings.yaml
-# Optional SD counters: enable only for the controller backing / (see README).
+# Optional SD counters: enable both lines for the controller backing / (see README).
+# Only this bounded check runs as root to traverse debugfs. A timeout is nonfatal.
+#ExecStartPre=-!/usr/bin/timeout 10s /bin/sh -c 'until [ -e /sys/kernel/debug/mmc0/err_stats ]; do /usr/bin/sleep 0.25; done'
 #OpenFile=/sys/kernel/debug/mmc0/err_stats:sdstats:read-only,graceful
 ExecStart=/usr/bin/python3 -B /usr/share/system_sensors/src/system_sensors.py %d/settings.yaml
 Restart=on-failure
