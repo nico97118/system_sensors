@@ -2,6 +2,7 @@
 
 from os import error, path
 import sys
+import json
 import time
 import yaml
 import signal
@@ -12,6 +13,7 @@ import paho.mqtt.client as mqtt
 import importlib.metadata
 
 from sensors import *
+from root_storage import read_root_storage
 
 
 mqttClient = None
@@ -19,6 +21,7 @@ global poll_interval
 devicename = None
 settings = {}
 external_drives = []
+discovered_storage = set()
 
 class ProgramKilled(Exception):
     pass
@@ -47,60 +50,93 @@ class Job(threading.Thread):
 
 
 def update_sensors():
-    payload_str = f'{{'
+    payload = {}
     for sensor, attr in sensors.items():
-        # Skip sensors that have been disabled or are missing
-        if sensor in external_drives:
-            payload_str += f'"{sensor}": "{attr["function"]()}",'
-        elif settings['sensors'][sensor] is not None:
-            if settings['sensors'][sensor] == True:
-                payload_str += f'"{sensor}": "{attr["function"]()}",'
-            elif settings['sensors'][sensor] is not False:
-                payload_str += f'"{sensor}": "{attr["function"](settings["sensors"][sensor])}",'
+        # Keep the existing string values for all legacy sensors.
+        option = True if sensor in external_drives else settings['sensors'][sensor]
+        if option is None or option is False:
+            continue
+        if option == True:
+            payload[sensor] = str(attr["function"]())
+        else:
+            payload[sensor] = str(attr["function"](option))
 
-    payload_str = payload_str[:-1]
-    payload_str += f'}}'
+    if settings['sensors'].get('root_storage') is True and not isDockerized:
+        readings = read_root_storage()
+        for sensor in readings:
+            if sensor not in discovered_storage:
+                publish_config(mqttClient, sensor, root_storage_sensors[sensor])
+                discovered_storage.add(sensor)
+        payload.update(readings)
+
     mqttClient.publish(
-        topic=f'system-sensors/{attr["sensor_type"]}/{devicename}/state',
-        payload=payload_str,
+        topic=f'system-sensors/sensor/{devicename}/state',
+        payload=json.dumps(payload),
         qos=1,
         retain=False,
     )
 
 
-def send_config_message(mqttClient):
+def publish_config(client, sensor, attr):
+    domain = attr["sensor_type"]
+    topic = f'system-sensors/sensor/{devicename}'
+    config = {
+        "name": attr["name"],
+        "state_topic": f"{topic}/state",
+        "value_template": f"{{{{value_json.{sensor}}}}}",
+        "default_entity_id": f"sensor.{devicename}_{domain}_{sensor}",
+        "unique_id": f"{devicename}_{domain}_{sensor}",
+        "availability_topic": f"{topic}/availability",
+        "device": {
+            "identifiers": [f"{devicename}_sensor"],
+            "name": f"{deviceNameDisplay} Sensors",
+            "model": deviceModel,
+            "manufacturer": deviceManufacturer,
+        },
+    }
+    if "class" in attr:
+        config["device_class"] = attr["class"]
+    if "state_class" in attr:
+        config["state_class"] = attr["state_class"]
+    if "unit" in attr:
+        config["unit_of_measurement"] = attr["unit"]
+    if "icon" in attr:
+        config["icon"] = f'mdi:{attr["icon"]}'
+    if "prop" in attr:
+        config.update({
+            key: value.replace("{device_name}", devicename)
+            for key, value in attr["prop"].items()
+        })
 
+    if sensor in root_storage_sensors:
+        # A missing counter affects only its own entity, even when the host is online.
+        config["default_entity_id"] = f"{domain}.{devicename}_{domain}_{sensor}"
+        config["value_template"] = "{{ value_json.get('" + sensor + "') }}"
+        config["availability_mode"] = "all"
+        config["availability"] = [
+            {"topic": config.pop("availability_topic")},
+            {
+                "topic": config["state_topic"],
+                "value_template": "{{ 'online' if '" + sensor + "' in value_json else 'offline' }}",
+            },
+        ]
+
+    client.publish(
+        topic=f'homeassistant/{domain}/{devicename}/{sensor}/config',
+        payload=json.dumps(config),
+        qos=1,
+        retain=True,
+    )
+
+
+def send_config_message(mqttClient):
     write_message_to_console('Sending config message to host...')
 
     for sensor, attr in sensors.items():
-        try:
-            # Added check in case sensor is an external drive, which is nested in the config
-            if sensor in external_drives or settings['sensors'][sensor]:
-                mqttClient.publish(
-                    topic=f'homeassistant/{attr["sensor_type"]}/{devicename}/{sensor}/config',
-                    payload = (f'{{'
-                                + (f'"device_class":"{attr["class"]}",' if 'class' in attr else '')
-                                + (f'"state_class":"{attr["state_class"]}",' if 'state_class' in attr else '')
-                                + f'"name":"{attr["name"]}",'
-                                + f'"state_topic":"system-sensors/sensor/{devicename}/state",'
-                                + (f'"unit_of_measurement":"{attr["unit"]}",' if 'unit' in attr else '')
-                                + f'"value_template":"{{{{value_json.{sensor}}}}}",'
-                                + f'"default_entity_id":"sensor.{devicename}_{attr["sensor_type"]}_{sensor}",'
-                                + f'"unique_id":"{devicename}_{attr["sensor_type"]}_{sensor}",'
-                                + f'"availability_topic":"system-sensors/sensor/{devicename}/availability",'
-                                + f'"device":{{"identifiers":["{devicename}_sensor"],'
-                                + f'"name":"{deviceNameDisplay} Sensors","model":"{deviceModel}", "manufacturer":"{deviceManufacturer}"}}'
-                                + (f',"icon":"mdi:{attr["icon"]}"' if 'icon' in attr else '')
-                                + (f',{attr["prop"].to_string(devicename)}' if 'prop' in attr else '')
-                                + f'}}'
-                    ),
-                    qos=1,
-                    retain=True,
-                )
-        except Exception as e:
-            write_message_to_console('An error was produced while processing ' + str(sensor) + ' with exception: ' + str(e))
-            print(str(settings))
-            raise
+        if sensor in external_drives or settings['sensors'][sensor]:
+            publish_config(mqttClient, sensor, attr)
+    for sensor in discovered_storage.copy():
+        publish_config(mqttClient, sensor, root_storage_sensors[sensor])
 
     mqttClient.publish(f'system-sensors/sensor/{devicename}/availability', 'online', retain=True)
 

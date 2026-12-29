@@ -17,6 +17,7 @@ It currently logs the following data:
 - CPU Clock Speed
 - Fan Speed
 - Disk usage
+- Root filesystem and SD diagnostics (optional)
 - Memory usage
 - Power status of the RPI
 - Last boot
@@ -61,7 +62,8 @@ You need to have at least **python 3.6** installed to use System Sensors.
 | timezone                        | true     | \       | Your local timezone (you can find the list of timezones here: [time zones](https://gist.github.com/heyalexej/8bf688fd67d7199be4a1682b3eec7568)) |
 | power_integer_state(Deprecated) | false    | false   | Deprecated                                                                                                                                      |
 | update_interval                 | false    | 60      | The update interval to send new values to the MQTT broker                                                                                       |
-| sensors                         | false    | \       | Enable/disable individual sensors (see example settings.yaml for how-to). Default is true for all sensors.                                      |
+| sensors                         | false    | \       | Enable/disable individual sensors. Built-in sensors default to true unless noted below.                                                          |
+| sensors:root_storage            | false    | false   | [Monitor the Linux root filesystem](#root-storage) and its SD controller when available.                                                         |
 
 7. `python3 src/system_sensors.py src/settings.yaml`
 8. (optional) create a service to autostart the script at boot, copy  the content of the `example_system_sensors.service` file into the editor:
@@ -71,7 +73,62 @@ You need to have at least **python 3.6** installed to use System Sensors.
    4. `sudo systemctl enable --now system_sensors.service`
    5. `sudo systemctl status system_sensors.service`
    
-# Docker 
+## Root storage
+
+On a Linux host, add `root_storage: true` to the existing `sensors` section of
+`src/settings.yaml` and restart System Sensors. The option is off by default.
+
+```yaml
+sensors:
+  disk_use: true
+  root_storage: true
+```
+
+The service samples `/` at the regular update interval. It uses the mounted
+device's major and minor numbers to find the partition in `/sys/dev/block`.
+No device names, write probes or extra packages are needed. The supplied Docker
+image skips these checks because its root mount belongs to the container.
+
+Home Assistant discovers each supported entity on the existing host device.
+The JSON keys on `system-sensors/sensor/<devicename>/state` are:
+
+| Key | What it measures |
+| --- | --- |
+| `root_read_only` | Problem sensor. `ON` when `/` is mounted read-only, `OFF` when mounted read-write. |
+| `root_ext4_errors` | Errors recorded by ext4 on the root filesystem. |
+| `root_ext4_last_error` | UTC timestamp of the last ext4 error. A kernel timestamp of zero means no recorded error (JSON `null`, shown as unknown). |
+| `root_ext4_writes` | Cumulative KiB written to this ext4 filesystem. Track daily changes in Home Assistant. |
+| `root_sd_crc_errors` | Command and data CRC errors on the SD host controller. |
+| `root_sd_timeouts` | SD host command and data timeouts, including request and controller timeouts when reported. |
+
+A read-only transition on a normally writable root deserves immediate attention.
+For counters, check the initial reading and alert on increases. SD host counters
+can reset on reboot. A new CRC error or timeout can indicate a communication
+problem. These readings cannot estimate remaining flash life or detect every
+I/O error logged by the kernel.
+
+- ext4 readings depend on the files in `/sys/fs/ext4/<partition>/`. Other
+  filesystems still report the root mount's read-only flag.
+- SD readings require a directly attached SD card, a matching MMC host and
+  readable `/sys/kernel/debug/mmcN/err_stats`. Many kernels restrict debugfs
+  to root. Leave it restricted if the service lacks access. USB readers and
+  eMMC do not expose these SD entities through this collector.
+- An unreadable metric is omitted from the sample. Its Home Assistant entity
+  becomes unavailable until it can be read again. Discovery messages are
+  retained, so an entity discovered earlier can remain unavailable after
+  disabling the option or changing hardware.
+
+### Testing root storage
+
+Run the tests from the repository root with the project dependencies installed:
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+The tests use simulated kernel files and a mock MQTT client.
+
+# Docker
 ## Preparations
 Before running this application in a docker container you'll need to add the following to the crontab
 ```

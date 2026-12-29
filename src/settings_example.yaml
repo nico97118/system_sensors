@@ -18,6 +18,7 @@ sensors:
   clock_speed: true
   fan_speed: false
   disk_use: true
+  root_storage: false # Optional Linux root mount, ext4 and SD diagnostics
   memory_use: true
   cpu_usage: true
   load_1m: true

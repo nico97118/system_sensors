@@ -354,6 +354,29 @@ def zpool_base(pool) -> dict:
         'function': lambda: get_zpool_use(f'{pool}')
         }
 
+# Discovered as a group only when root_storage is enabled and a reading exists.
+root_storage_sensors = {
+    'root_read_only': {
+        'name': 'Root Read-only', 'sensor_type': 'binary_sensor', 'class': 'problem',
+    },
+    'root_ext4_errors': {
+        'name': 'Root ext4 Errors', 'sensor_type': 'sensor', 'state_class': 'total_increasing',
+    },
+    'root_ext4_last_error': {
+        'name': 'Root ext4 Last Error', 'sensor_type': 'sensor', 'class': 'timestamp',
+    },
+    'root_ext4_writes': {
+        'name': 'Root ext4 Writes', 'sensor_type': 'sensor', 'class': 'data_size',
+        'state_class': 'total_increasing', 'unit': 'KiB',
+    },
+    'root_sd_crc_errors': {
+        'name': 'Root SD CRC Errors', 'sensor_type': 'sensor', 'state_class': 'total_increasing',
+    },
+    'root_sd_timeouts': {
+        'name': 'Root SD Timeouts', 'sensor_type': 'sensor', 'state_class': 'total_increasing',
+    },
+}
+
 sensors = {
           'temperature':
                 {'name':'Temperature',

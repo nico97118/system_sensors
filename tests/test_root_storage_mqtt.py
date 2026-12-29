@@ -1,0 +1,168 @@
+"""Exercise the publisher without connecting to a broker or reading host sensors."""
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, mock_open, patch
+
+import yaml
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+sys.path.insert(0, str(SRC))
+# sensors.py reads /etc/os-release at import time, also on non-Linux test hosts.
+with patch("builtins.open", mock_open(read_data='ID=debian\nNAME=Linux\n')):
+    import system_sensors as app
+
+
+class StorageMQTTTest(unittest.TestCase):
+    def setUp(self):
+        self.client = Mock()
+        self.display = app.sensors["display"]
+        self.config = {"sensors": {"disk_use": True, "power_status": True}}
+        # End the registry with a binary sensor to catch state topic regressions.
+        sensors = {
+            "disk_use": dict(app.sensors["disk_use"], function=lambda: 17.5),
+            "power_status": dict(app.sensors["power_status"], function=lambda: "OFF"),
+        }
+        globals_patch = patch.multiple(
+            app, sensors=sensors, settings=self.config, discovered_storage=set(),
+            mqttClient=self.client, devicename="pi", deviceNameDisplay="Pi",
+            deviceManufacturer="Test", deviceModel="Pi 4", isDockerized=False, create=True,
+        )
+        self.addCleanup(globals_patch.stop)
+        globals_patch.start()
+        collect = patch.object(app, "read_root_storage")
+        self.addCleanup(collect.stop)
+        self.collect = collect.start()
+
+    def messages(self):
+        return [call.kwargs for call in self.client.publish.call_args_list if "topic" in call.kwargs]
+
+    def discoveries(self):
+        return {msg["topic"]: json.loads(msg["payload"]) for msg in self.messages()
+                if msg["topic"].endswith("/config") and msg["payload"]}
+
+    def state(self):
+        msg = self.messages()[-1]
+        self.assertEqual(msg["topic"], "system-sensors/sensor/pi/state")
+        self.assertEqual(msg["qos"], 1)
+        self.assertFalse(msg["retain"])
+        return json.loads(msg["payload"])
+
+    def test_example_config_and_defaults_are_opt_in(self):
+        example = yaml.safe_load((SRC / "settings_example.yaml").read_text())
+        self.assertIs(example["sensors"]["root_storage"], False)
+        defaults = app.set_defaults({"mqtt": {}, "timezone": "UTC"})
+        self.assertFalse(defaults["sensors"].get("root_storage"))
+        self.assertTrue(defaults["sensors"]["disk_use"])
+
+    def test_storage_only_and_missing_readings_still_publish_json(self):
+        self.config["sensors"].update(disk_use=False, power_status=False, root_storage=True)
+        self.collect.side_effect = [{"root_read_only": "ON"}, {}]
+        app.update_sensors()
+        self.assertEqual(self.state(), {"root_read_only": "ON"})
+        self.assertEqual(list(self.discoveries()), ["homeassistant/binary_sensor/pi/root_read_only/config"])
+        app.update_sensors()
+        self.assertEqual(self.state(), {})
+
+    def test_existing_configuration_and_explicit_opt_out(self):
+        for option in ({}, {"root_storage": False}):
+            with self.subTest(option=option):
+                self.client.reset_mock()
+                app.settings = app.set_defaults({"mqtt": {}, "timezone": "UTC", "sensors": option})
+                app.send_config_message(self.client)
+                app.update_sensors()
+                self.assertEqual(self.state(), {"disk_use": "17.5", "power_status": "OFF"})
+                configs = self.discoveries()
+                self.assertEqual(set(configs), {
+                    "homeassistant/sensor/pi/disk_use/config",
+                    "homeassistant/binary_sensor/pi/power_status/config",
+                })
+                for config in configs.values():
+                    self.assertEqual(config["state_topic"], "system-sensors/sensor/pi/state")
+                    self.assertEqual(config["availability_topic"], "system-sensors/sensor/pi/availability")
+                self.assertEqual(configs["homeassistant/sensor/pi/disk_use/config"]["unique_id"],
+                                 "pi_sensor_disk_use")
+                self.collect.assert_not_called()
+
+    def test_discovery_uses_supported_metrics_and_preserves_types(self):
+        self.config["sensors"]["root_storage"] = True
+        self.collect.return_value = {
+            "root_read_only": "OFF", "root_ext4_errors": 0, "root_ext4_last_error": None,
+            "root_ext4_writes": 678, "root_sd_crc_errors": 2, "root_sd_timeouts": 3,
+        }
+        app.send_config_message(self.client)
+        app.update_sensors()
+        self.collect.assert_called_once_with()
+        state = self.state()
+        self.assertEqual(state["disk_use"], "17.5")
+        self.assertEqual({k: state[k] for k in self.collect.return_value}, self.collect.return_value)
+        configs = self.discoveries()
+        self.assertEqual(len(configs), 8)
+        for key in self.collect.return_value:
+            domain = "binary_sensor" if key == "root_read_only" else "sensor"
+            config = configs[f"homeassistant/{domain}/pi/{key}/config"]
+            self.assertEqual(config["device"], configs["homeassistant/sensor/pi/disk_use/config"]["device"])
+            self.assertEqual(config["unique_id"], f"pi_{domain}_{key}")
+            self.assertEqual(config["default_entity_id"], f"{domain}.pi_{domain}_{key}")
+            self.assertEqual(config["state_topic"], "system-sensors/sensor/pi/state")
+            self.assertEqual(config["availability_mode"], "all")
+            host, metric = config["availability"]
+            self.assertEqual(host["topic"], "system-sensors/sensor/pi/availability")
+            self.assertEqual(metric["topic"], config["state_topic"])
+            self.assertIn(key, metric["value_template"])
+        self.assertEqual(configs["homeassistant/binary_sensor/pi/root_read_only/config"]["device_class"],
+                         "problem")
+        self.assertEqual(configs["homeassistant/sensor/pi/root_ext4_last_error/config"]["device_class"],
+                         "timestamp")
+        self.assertEqual(configs["homeassistant/sensor/pi/root_ext4_writes/config"]["unit_of_measurement"],
+                         "KiB")
+        self.assertTrue(all(m["retain"] for m in self.messages() if m["topic"].endswith("/config")))
+
+    def test_loss_and_recovery_of_one_counter(self):
+        self.config["sensors"]["root_storage"] = True
+        self.collect.side_effect = [
+            {"root_read_only": "OFF"},
+            {"root_read_only": "OFF", "root_ext4_errors": 1},
+            {"root_read_only": "ON"},
+            {"root_read_only": "ON", "root_ext4_errors": 0},
+        ]
+        for count in (None, 1, None, 0):
+            app.update_sensors()
+            state = self.state()
+            if count is None:
+                self.assertNotIn("root_ext4_errors", state)
+            else:
+                self.assertEqual(state["root_ext4_errors"], count)
+            self.assertEqual(state["disk_use"], "17.5")
+        self.assertEqual(self.collect.call_count, 4)
+        self.assertEqual(len([m for m in self.messages() if m["retain"]]), 2)
+        self.client.reset_mock()
+        app.send_config_message(self.client)
+        self.assertEqual(len(self.discoveries()), 4)
+
+    def test_container_does_not_report_its_own_root(self):
+        self.config["sensors"]["root_storage"] = True
+        with patch.object(app, "isDockerized", True):
+            app.update_sensors()
+        self.collect.assert_not_called()
+        self.assertFalse(self.discoveries())
+        self.assertEqual(self.state()["disk_use"], "17.5")
+
+    def test_external_drive_and_display_keep_their_discovery_and_state(self):
+        self.config["sensors"]["display"] = True
+        app.sensors["display"] = dict(self.display, function=lambda: "1")
+        app.sensors["disk_use_usb"] = dict(app.sensors["disk_use"], function=lambda: 22)
+        with patch.object(app, "external_drives", ["disk_use_usb"]):
+            app.send_config_message(self.client)
+            app.update_sensors()
+        display = self.discoveries()["homeassistant/switch/pi/display/config"]
+        self.assertEqual(display["command_topic"], "system-sensors/sensor/pi/command")
+        self.assertEqual(display["state_on"], "1")
+        self.assertEqual(self.state()["disk_use_usb"], "22")
+        self.assertEqual(self.state()["display"], "1")
+
+
+if __name__ == "__main__":
+    unittest.main()
