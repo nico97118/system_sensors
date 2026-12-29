@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -52,6 +53,96 @@ class RootStorageTest(unittest.TestCase):
             "# CMDQ Request Timedout:\t 0\n# Controller Timedout errors:\t 0\n"
         )
 
+    def deny_stats_path(self):
+        # Deny only debugfs path lookup, even for a test runner with root access.
+        read = Path.read_text
+
+        def denied(path, **kwargs):
+            if path == self.stats:
+                raise PermissionError
+            return read(path, **kwargs)
+
+        return patch.object(Path, "read_text", denied)
+
+    @contextmanager
+    def openfile(self, path=None, mode="rb"):
+        """Use a real descriptor, with unrelated names in any preceding slots."""
+        with (path or self.stats).open(mode) as stream, ExitStack() as stack:
+            fd = stream.fileno()
+            names = ["other"] * (fd - 3) + ["sdstats"]
+            stack.enter_context(patch.dict(os.environ, {
+                "LISTEN_PID": str(os.getpid()),
+                "LISTEN_FDS": str(len(names)),
+                "LISTEN_FDNAMES": ":".join(names),
+            }))
+            if not sys.platform.startswith("linux"):
+                # macOS has no /proc/self/fd. Preserve normal sysfs symlinks.
+                readlink = os.readlink
+
+                def proc_link(link, *args, **kwargs):
+                    if str(link) == f"/proc/self/fd/{fd}":
+                        return stream.name
+                    return readlink(link, *args, **kwargs)
+
+                stack.enter_context(patch("root_storage.os.readlink", proc_link))
+            yield stream
+
+    def test_openfile_reads_the_named_root_controller_on_every_poll(self):
+        self.sd_root()
+        with open(os.devnull, "rb") as other, self.openfile() as stream, self.deny_stats_path():
+            fd = stream.fileno()
+            self.assertGreater(fd, other.fileno())
+            os.set_inheritable(fd, True)
+            stream.seek(10)
+            self.assertEqual(self.sample()["root_sd_crc_errors"], 7)
+            self.assertFalse(os.get_inheritable(fd))
+            self.stats.write_text("# Command CRC Errors Occurred: 4\n# Data CRC Errors Occurred: 6\n")
+            self.assertEqual(self.sample(), {"root_read_only": "OFF", "root_sd_crc_errors": 10})
+            self.assertEqual(stream.tell(), 10)
+
+    def test_direct_access_takes_priority_over_openfile(self):
+        self.sd_root()
+        with self.openfile(), patch("root_storage.os.pread", side_effect=AssertionError):
+            self.assertEqual(self.sample()["root_sd_timeouts"], 5)
+
+    def test_openfile_rejects_another_controller_and_writable_descriptors(self):
+        self.sd_root()
+        wrong = self.stats.parent.parent / "mmc0/err_stats"
+        wrong.parent.mkdir()
+        wrong.write_bytes(self.stats.read_bytes())
+        with self.deny_stats_path(), patch("root_storage.os.pread") as read:
+            for path, mode in ((wrong, "rb"), (self.stats, "r+b")):
+                with self.subTest(path=path, mode=mode), self.openfile(path, mode):
+                    self.assertEqual(self.sample(), {"root_read_only": "OFF"})
+            read.assert_not_called()
+
+    def test_unrelated_or_inconsistent_activation_does_not_touch_descriptors(self):
+        self.sd_root()
+        with self.openfile(), self.deny_stats_path(), patch("root_storage.os.set_inheritable") as setter:
+            for change in (
+                {"LISTEN_PID": str(os.getpid() + 1)}, {"LISTEN_PID": ""},
+                {"LISTEN_FDS": "0"}, {"LISTEN_FDS": "bad"},
+                {"LISTEN_FDNAMES": os.environ["LISTEN_FDNAMES"].replace("sdstats", "other")},
+                {"LISTEN_FDS": "2", "LISTEN_FDNAMES": "sdstats:sdstats"},
+            ):
+                with self.subTest(change=change), patch.dict(os.environ, change):
+                    self.assertEqual(self.sample(), {"root_read_only": "OFF"})
+            setter.assert_not_called()
+
+    def test_openfile_failure_preserves_root_and_ext4(self):
+        self.sd_root()
+        self.ext4.mkdir(parents=True)
+        (self.ext4 / "errors_count").write_text("1")
+        with self.openfile() as stream, self.deny_stats_path():
+            oversized = self.stats.read_bytes().ljust(8193, b" ")
+            for result in (OSError("read failed"), b"\xff", oversized):
+                with self.subTest(result=type(result).__name__):
+                    with patch("root_storage.os.pread", side_effect=[result]):
+                        self.assertEqual(self.sample(), {"root_read_only": "OFF", "root_ext4_errors": 1})
+            self.assertEqual(self.sample()["root_sd_timeouts"], 5)
+            stream.close()
+            self.assertEqual(self.sample(), {"root_read_only": "OFF", "root_ext4_errors": 1})
+
     def test_sd_controller_follows_root_and_handles_reset(self):
         self.sd_root()
         self.assertEqual(self.sample(), {
@@ -94,14 +185,7 @@ class RootStorageTest(unittest.TestCase):
         self.sd_root()
         self.ext4.mkdir(parents=True)
         (self.ext4 / "errors_count").write_text("1")
-        read = Path.read_text
-
-        def denied(path, **kwargs):
-            if path == self.stats:
-                raise PermissionError
-            return read(path, **kwargs)
-
-        with patch.object(Path, "read_text", denied):
+        with self.deny_stats_path():
             self.assertEqual(self.sample(), {"root_read_only": "OFF", "root_ext4_errors": 1})
         self.assertEqual(self.sample()["root_sd_timeouts"], 5)
 

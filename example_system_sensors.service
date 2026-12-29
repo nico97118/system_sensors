@@ -1,11 +1,24 @@
 [Unit]
-Description=Python based System Sensor Service for MQTT
-After=multi-user.target
+Description=System Sensors MQTT collector
+After=network.target
 
 [Service]
-User=pi
-Type=idle
-ExecStart=/usr/bin/python3 /home/pi/system_sensors/src/system_sensors.py /home/pi/system_sensors/src/settings.yaml
+Type=exec
+User=system-sensors
+Group=system-sensors
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+
+LoadCredential=settings.yaml:/etc/system-sensors/settings.yaml
+# Optional SD counters: enable only for the controller backing / (see README).
+#OpenFile=/sys/kernel/debug/mmc0/err_stats:sdstats:read-only,graceful
+ExecStart=/usr/bin/python3 -B /usr/share/system_sensors/src/system_sensors.py %d/settings.yaml
+Restart=on-failure
+RestartSec=10s
 
 [Install]
 WantedBy=multi-user.target

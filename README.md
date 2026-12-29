@@ -39,7 +39,7 @@ You need to have at least **python 3.6** installed to use System Sensors.
 
 # Installation:
 
-1. Clone this repo >> git clone https://github.com/Sennevds/system_sensors.git
+1. Clone this repository with `git clone <repository-url> system_sensors`.
 2. `cd system_sensors`
 3. `sudo apt-get install python3-dev`
 4. `sudo apt-get install python3-apt`
@@ -66,12 +66,7 @@ You need to have at least **python 3.6** installed to use System Sensors.
 | sensors:root_storage            | false    | false   | [Monitor the Linux root filesystem](#root-storage) and its SD controller when available.                                                         |
 
 7. `python3 src/system_sensors.py src/settings.yaml`
-8. (optional) create a service to autostart the script at boot, copy  the content of the `example_system_sensors.service` file into the editor:
-   1. `sudo systemctl edit --force --full system_sensors`
-   2. edit the path to your script path and settings.yaml. Also make sure you replace pi in "User=pi" with the account from which this script will be run. This is typically 'pi' on default raspbian system.
-   3. `sudo systemctl daemon-reload`
-   4. `sudo systemctl enable --now system_sensors.service`
-   5. `sudo systemctl status system_sensors.service`
+8. (optional) [Run the collector as a dedicated systemd user](#dedicated-systemd-service).
    
 ## Root storage
 
@@ -112,9 +107,9 @@ I/O error logged by the kernel.
 - ext4 readings depend on the files in `/sys/fs/ext4/<partition>/`. Other
   filesystems still report the root mount's read-only flag.
 - SD readings require a directly attached SD card, a matching MMC host and
-  readable `/sys/kernel/debug/mmcN/err_stats`. Many kernels restrict debugfs
-  to root. Leave it restricted if the service lacks access. USB readers and
-  eMMC do not expose these SD entities through this collector.
+  access to `/sys/kernel/debug/mmcN/err_stats`. On systems with restricted
+  debugfs, [pass that file through systemd](#sd-counters-with-openfile).
+  USB readers and eMMC do not expose these SD entities through this collector.
 - An unreadable metric is omitted from the sample. Its Home Assistant entity
   becomes unavailable until it can be read again. Discovery messages are
   retained, so an entity discovered earlier can remain unavailable after
@@ -134,7 +129,84 @@ Run the tests from the repository root with the project dependencies installed:
 python3 -m unittest discover -s tests -v
 ```
 
-The tests use simulated kernel files and a mock MQTT client.
+The tests use simulated kernel files, real file descriptors and a mock MQTT
+client. They do not require a running systemd instance or access to debugfs.
+
+## Dedicated systemd service
+
+The [example unit](example_system_sensors.service) runs the collector as
+`system-sensors` with no capabilities. On a fresh Debian or Raspberry Pi OS
+installation with systemd 247 or newer, run these commands from the repository
+root after configuring the sensors. The example uses `/usr/bin/python3`. If
+you installed the dependencies in a virtual environment, point `ExecStart=`
+at its Python interpreter outside `/home` (the unit uses `ProtectHome=yes`).
+
+```sh
+sudo useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin system-sensors
+sudo install -d -o root -g root -m 0755 /usr/share/system_sensors/src
+sudo install -o root -g root -m 0644 src/*.py /usr/share/system_sensors/src/
+sudo install -d -o root -g root -m 0700 /etc/system-sensors
+sudo install -o root -g root -m 0600 src/settings.yaml /etc/system-sensors/settings.yaml
+sudo install -o root -g root -m 0644 example_system_sensors.service /etc/systemd/system/system_sensors.service
+```
+
+[`LoadCredential=`](https://manpages.debian.org/trixie/systemd/systemd.exec.5.en.html#LoadCredential=)
+gives the service a private copy of the YAML at `%d/settings.yaml`. For an
+existing installation, point `LoadCredential=` at the current protected
+settings file and keep its contents and MQTT identity. Restart the service
+after editing the source YAML. Check access to any external mounts and TLS
+files from the service account. Paths under home directories are hidden.
+
+### SD counters with OpenFile
+
+Enable `sensors.root_storage` in the YAML. The collector tries the usual
+file path first. If access fails, systemd 253 or newer can pass a read-only
+descriptor for that controller's statistics at startup. The account needs
+neither sudo nor access to the rest of debugfs.
+
+Find the controller backing the root filesystem:
+
+```sh
+readlink -f "/sys/dev/block/$(findmnt -rn -o MAJ:MIN --target /)"
+```
+
+For a path ending in `mmc_host/mmc2/mmc2:1234/block/mmcblk1/mmcblk1p3`, use
+`mmc2` (the component after `mmc_host`). Check that the card's `type` file
+under `mmc2:1234/` says `SD`. Uncomment the installed unit's `OpenFile=` line
+and adjust the controller, or add a drop-in with
+`sudo systemctl edit system_sensors.service`:
+
+```ini
+[Service]
+OpenFile=/sys/kernel/debug/mmc2/err_stats:sdstats:read-only,graceful
+```
+
+Use exactly one descriptor named `sdstats`. The collector checks the
+[activation metadata](https://man7.org/linux/man-pages/man3/sd_listen_fds.3.html),
+the read-only mode and the path against the current root controller. It reads
+from offset zero on every poll. A missing or mismatched descriptor leaves
+the other root and ext4 readings available. With
+[`graceful`](https://manpages.debian.org/trixie/systemd/systemd.service.5.en.html#OpenFile=),
+the service can start if the file is absent. Restart it once the file is
+available to receive a new descriptor.
+
+### Starting and checking the service
+
+When migrating, keep the existing unit name and check its drop-ins for an
+old `ExecStart=` wrapper or duplicate `OpenFile=` lines. Run only one
+collector per MQTT client ID. For the example unit:
+
+```sh
+sudo systemd-analyze verify /etc/systemd/system/system_sensors.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now system_sensors.service
+sudo systemctl show system_sensors.service -p User -p Group -p OpenFile -p MainPID
+sudo journalctl -u system_sensors.service -n 30
+```
+
+Restart an already active unit to apply changes. Check the MQTT state topic
+for `root_read_only` and the available ext4 readings. On a supported SD card,
+check for `root_sd_crc_errors` and `root_sd_timeouts` on successive polls.
 
 # Docker
 ## Preparations

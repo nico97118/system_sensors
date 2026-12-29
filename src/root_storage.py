@@ -1,8 +1,12 @@
 """Read Linux root mount, ext4 and SD host counters without probing the medium."""
 
+import fcntl
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+
+
+_MAX_SD_STATS_BYTES = 8192
 
 
 def _counter(path):
@@ -35,6 +39,34 @@ def _read_ext4(directory):
     return readings
 
 
+def _read_sd_stats(path):
+    try:
+        return path.read_text(encoding="ascii")
+    except OSError:
+        # A system service may have been given just this file via OpenFile=.
+        # LISTEN_FDNAMES follows descriptor order, starting at SD_LISTEN_FDS_START.
+        names = os.environ.get("LISTEN_FDNAMES", "").split(":")
+        if (os.environ.get("LISTEN_PID") != str(os.getpid())
+                or os.environ.get("LISTEN_FDS") != str(len(names))
+                or names.count("sdstats") != 1):
+            raise
+
+    fd = 3 + names.index("sdstats")
+    # Check the kernel's link without reopening or traversing restricted debugfs.
+    if os.readlink(f"/proc/self/fd/{fd}") != str(path):
+        return ""
+    if (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE) != os.O_RDONLY:
+        return ""
+    os.set_inheritable(fd, False)
+
+    # err_stats is a small sequence file. Always read a fresh sample at offset
+    # zero and leave the inherited file offset alone.
+    data = os.pread(fd, _MAX_SD_STATS_BYTES + 1, 0)
+    if len(data) > _MAX_SD_STATS_BYTES:
+        return ""  # A truncated set of counters could look like a lower total.
+    return data.decode("ascii")
+
+
 def _read_sd(sysfs, partition):
     # /.../mmc_host/mmcN/mmcN:XXXX/block/mmcblkN[/mmcblkNpX]
     try:
@@ -45,7 +77,7 @@ def _read_sd(sysfs, partition):
             return {}
         if (card / "type").read_text(encoding="ascii").strip() != "SD":
             return {}
-        lines = (sysfs / "kernel/debug" / host.name / "err_stats").read_text(encoding="ascii")
+        lines = _read_sd_stats(sysfs / "kernel/debug" / host.name / "err_stats")
     except (OSError, UnicodeError):
         return {}
 
