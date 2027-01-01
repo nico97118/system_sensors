@@ -99,10 +99,10 @@ def get_last_message():
     return str(as_local(utc_from_timestamp(time.time())).isoformat())
 
 def get_updates():
-    cache = apt.Cache()
-    cache.open(None)
-    cache.upgrade()
-    return str(cache.get_changes().__len__())
+    # Count installed packages with a newer candidate, including those
+    # held back by a conservative upgrade. Index refresh belongs to APT.
+    with apt.Cache() as cache:
+        return str(sum(pkg.is_upgradable for pkg in cache))
 
 # Temperature method depending on system distro
 def get_temp():

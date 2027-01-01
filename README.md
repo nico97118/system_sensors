@@ -63,11 +63,28 @@ You need to have at least **python 3.6** installed to use System Sensors.
 | power_integer_state(Deprecated) | false    | false   | Deprecated                                                                                                                                      |
 | update_interval                 | false    | 60      | The update interval to send new values to the MQTT broker                                                                                       |
 | sensors                         | false    | \       | Enable/disable individual sensors. Built-in sensors default to true unless noted below.                                                          |
+| sensors:updates                 | false    | true    | [Count available APT updates](#apt-updates) using the local package index. |
 | sensors:root_storage            | false    | false   | [Monitor the Linux root filesystem](#root-storage) and its SD controller when available.                                                         |
 
 7. `python3 src/system_sensors.py src/settings.yaml`
 8. (optional) [Run the collector as a dedicated systemd user](#dedicated-systemd-service).
    
+## APT updates
+
+On Debian-based systems with `python3-apt`, the `updates` sensor counts installed
+packages with a newer candidate version. This includes packages that a
+conservative upgrade would keep back. Newly required dependencies do not
+increase the count. The MQTT value remains a decimal string.
+
+The collector only reads the local APT cache. A zero count can be misleading
+when the index is stale. Refresh it on the host with `sudo apt-get update`
+or use the host's periodic APT configuration. For example, on a system using
+`apt-daily.timer`, set `APT::Periodic::Update-Package-Lists "1";` in a file
+under `/etc/apt/apt.conf.d/` to request daily index refreshes. This setting
+does not enable automatic package installation. Check the last refresh with
+`journalctl -u apt-daily.service` and compare the count with
+`apt list --upgradable` in the same environment as the collector.
+
 ## Root storage
 
 On a Linux host, add `root_storage: true` to the existing `sensors` section of
