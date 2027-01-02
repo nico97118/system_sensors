@@ -122,7 +122,23 @@ def _read_sd(sysfs, partition):
     return readings
 
 
-def read_root_storage(sysfs=Path("/sys")):
+def _host_root_mode(mountinfo, dev_id):
+    # ProtectSystem=strict makes statvfs("/") report the service's private mount.
+    # PID 1 sees the host mount. Match both the mount point and the block device.
+    try:
+        with mountinfo.open("rb") as mounts:
+            for line in mounts:
+                fields = line.split()
+                if len(fields) < 10 or fields[4] != b"/" or fields[2] != dev_id.encode():
+                    continue
+                mode = fields[5].split(b",", 1)[0]
+                return {b"ro": "ON", b"rw": "OFF"}.get(mode)
+    except OSError:
+        pass
+    return None
+
+
+def read_root_storage(sysfs=Path("/sys"), mountinfo=Path("/proc/1/mountinfo")):
     """Return one sample, omitting only metrics that could not be read."""
     # Custom Docker/Podman images may omit the project's container flag.
     if os.path.isfile("/.dockerenv") or os.path.isfile("/run/.containerenv"):
@@ -140,11 +156,9 @@ def read_root_storage(sysfs=Path("/sys")):
         return {}
 
     readings = {}
-    try:
-        read_only = os.statvfs("/").f_flag & os.ST_RDONLY
-        readings["root_read_only"] = "ON" if read_only else "OFF"
-    except OSError:
-        pass
+    mode = _host_root_mode(mountinfo, dev_id)
+    if mode is not None:
+        readings["root_read_only"] = mode
 
     readings.update(_read_ext4(sysfs / "fs/ext4" / partition.name))
     readings.update(_read_sd(sysfs, partition))

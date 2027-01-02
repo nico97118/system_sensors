@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from root_storage import read_root_storage
@@ -29,17 +29,36 @@ class RootStorageTest(unittest.TestCase):
         self.card = self.sysfs / "devices/mmc_host/mmc2/mmc2:1234"
         self.ext4 = self.sysfs / "fs/ext4/mmcblk1p3"
         self.stats = self.sysfs / "kernel/debug/mmc2/err_stats"
-        self.mount = Mock(f_flag=0)
+        self.mountinfo = self.sysfs / "mountinfo"
+        self.set_mount("rw")
         # Ignore the runner's own container markers when simulating a host.
         markers = patch("root_storage.os.path.isfile", return_value=False)
         self.addCleanup(markers.stop)
         self.marker = markers.start()
-        statvfs = patch("root_storage.os.statvfs", return_value=self.mount)
-        self.addCleanup(statvfs.stop)
-        statvfs.start()
+
+    def set_mount(self, mode):
+        self.mountinfo.write_text(
+            f"11 1 {self.link.name} / /opt ro - ext4 /dev/root rw\n"
+            f"12 1 {self.link.name} / / {mode},noatime - ext4 /dev/root rw\n"
+        )
 
     def sample(self):
-        return read_root_storage(self.sysfs)
+        return read_root_storage(self.sysfs, self.mountinfo)
+
+    def test_private_read_only_mount_does_not_trigger_a_host_alert(self):
+        self.partition("block/sda/sda3")
+        with patch("root_storage.os.statvfs") as private:
+            private.return_value.f_flag = os.ST_RDONLY
+            self.assertEqual(self.sample(), {"root_read_only": "OFF"})
+
+    def test_unverified_host_mount_is_omitted(self):
+        self.partition("block/sda/sda3")
+        for line in ("", "truncated", "12 1 8:99 / / ro - ext4 /dev/other rw"):
+            with self.subTest(line=line):
+                self.mountinfo.write_text(line)
+                self.assertEqual(self.sample(), {})
+        self.set_mount("unknown")
+        self.assertEqual(self.sample(), {})
 
     def partition(self, path):
         part = self.sysfs / "devices" / path
@@ -172,7 +191,7 @@ class RootStorageTest(unittest.TestCase):
         })
         (ext4 / "errors_count").write_text("2\n")
         (ext4 / "last_error_time").write_text("1704067200\n")
-        self.mount.f_flag = os.ST_RDONLY
+        self.set_mount("ro")
         values = self.sample()
         self.assertEqual(values["root_read_only"], "ON")
         self.assertEqual(values["root_ext4_errors"], 2)
@@ -275,14 +294,14 @@ class RootStorageTest(unittest.TestCase):
 
     def test_container_markers_override_a_visible_host_block_device(self):
         self.sd_root()
-        self.mount.f_flag = os.ST_RDONLY
+        self.set_mount("ro")
         for marker in ("/.dockerenv", "/run/.containerenv"):
             with self.subTest(marker=marker):
                 self.marker.side_effect = lambda name: name == marker
                 self.assertEqual(self.sample(), {})
 
     def test_unidentified_read_only_mount_is_not_a_host_disk(self):
-        self.mount.f_flag = os.ST_RDONLY
+        self.set_mount("ro")
         self.assertEqual(self.sample(), {})
         self.link.symlink_to(self.sysfs / "devices/missing")
         self.assertEqual(self.sample(), {})
@@ -297,8 +316,8 @@ class RootStorageTest(unittest.TestCase):
         ext4 = self.sysfs / "fs/ext4/sda3"
         ext4.mkdir(parents=True)
         (ext4 / "errors_count").write_text("1")
-        with patch("root_storage.os.statvfs", side_effect=OSError):
-            self.assertEqual(self.sample(), {"root_ext4_errors": 1})
+        self.mountinfo.unlink()
+        self.assertEqual(self.sample(), {"root_ext4_errors": 1})
 
 
 if __name__ == "__main__":

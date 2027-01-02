@@ -103,6 +103,12 @@ read-only overlay from triggering a host alert. Run the collector directly on
 the host. The supplied Docker image and containers identified by `/.dockerenv`
 or `/run/.containerenv` skip these checks.
 
+The collector reads the mount options for `/` from `/proc/1/mountinfo` so
+systemd services can keep `ProtectSystem=strict` without triggering a false
+read-only alert. If the file is inaccessible or no matching root device and
+mount mode can be identified, the collector omits `root_read_only` and
+continues reporting available ext4 and SD counters.
+
 Home Assistant discovers each supported entity on the existing host device.
 The JSON keys on `system-sensors/sensor/<devicename>/state` are:
 
