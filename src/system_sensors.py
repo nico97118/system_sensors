@@ -25,6 +25,7 @@ devicename = None
 settings = {}
 external_drives = []
 discovered_storage = set()
+MQTT_RETRY_SECONDS = 10
 
 class ProgramKilled(Exception):
     pass
@@ -252,26 +253,39 @@ def get_host_model():
         model = f'{deviceManufacturer} {deviceNameDisplay}'
     return model
 
+def connect_mqtt(client, host, port):
+    client.reconnect_delay_set(min_delay=1, max_delay=MQTT_RETRY_SECONDS)
+    while True:
+        try:
+            client.connect(host, port)
+            # Process CONNACK and queue discovery before the first state sample.
+            while not client.is_connected():
+                if client.loop(timeout=1) != mqtt.MQTT_ERR_SUCCESS:
+                    raise ConnectionError("Broker did not accept the connection")
+            return
+        except OSError as exc:
+            logging.warning("MQTT connection failed (%s). Retrying in %s seconds.", exc, MQTT_RETRY_SECONDS)
+            time.sleep(MQTT_RETRY_SECONDS)
+
+
 def on_connect(client, userdata, flags, reason_code='', properties=''):
     if reason_code == 0:
         write_message_to_console('Connected to broker')
-        print("subscribing : " + f"{ha_status}/status")
+        send_config_message(client)
         client.subscribe(f"{ha_status}/status")
-        print("subscribing : " + f"system-sensors/sensor/{devicename}/availability")
-        mqttClient.publish(f'system-sensors/sensor/{devicename}/availability', 'online', retain=True)
-        print("subscribing : " + f"system-sensors/sensor/{devicename}/command")
-        client.subscribe(f"system-sensors/sensor/{devicename}/command")#subscribe
+        client.subscribe(f"system-sensors/sensor/{devicename}/command")
         client.publish(f"system-sensors/sensor/{devicename}/command", "setup", retain=True)
-    elif reason_code == 'Bad user name or password':
+    elif reason_code == 4 or reason_code == 'Bad user name or password':
         write_message_to_console('Authentication failed.\n Exiting.')
-        sys.exit()
+        sys.exit(1)
     else:
         write_message_to_console('Connection failed')
 
 def on_message(client, userdata, message):
     payload = message.payload.decode()
     print(f'Message received: {payload}')
-    if payload == 'online':
+    # A retained status replay follows our own discovery on subscribe.
+    if payload == 'online' and not message.retain:
         send_config_message(client)
     elif payload in ("display_on", "display_off") and settings["sensors"].get("display"):
         power = "1" if payload == "display_on" else "0"
@@ -344,30 +358,11 @@ if __name__ == '__main__':
     signal.signal(signal.SIGTERM, signal_handler)
     signal.signal(signal.SIGINT, signal_handler)
 
-    while True:
-        try:
-            mqttClient.connect(settings['mqtt']['hostname'], settings['mqtt']['port'])
-            break
-        except ConnectionRefusedError:
-            # sleep for 2 minutes if broker is unavailable and retry.
-            # Make this value configurable?
-            # this feels like a dirty hack. Is there some other way to do this?
-            time.sleep(120)
-        except OSError:
-            # sleep for 10 minutes if broker is not reachable, i.e. network is down
-            # Make this value configurable?
-            # this feels like a dirty hack. Is there some other way to do this?
-            time.sleep(600)
-    try:
-        send_config_message(mqttClient)
-    except Exception as e:
-        write_message_to_console('Error while attempting to send config to MQTT host: ' + str(e))
-        exit()
+    connect_mqtt(mqttClient, settings['mqtt']['hostname'], settings['mqtt']['port'])
+    mqttClient.loop_start()
     job = Job(interval=dt.timedelta(seconds=poll_interval), execute=update_sensors)
     job.run_once()
     job.start()
-
-    mqttClient.loop_start()
 
     while True:
         try:

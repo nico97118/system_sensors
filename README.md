@@ -10,6 +10,11 @@
 
 I’ve created a simple python script that runs every 60 seconds and sends several system data over MQTT. It uses the MQTT Discovery for Home Assistant so you don’t need to configure anything in Home Assistant if you have discovery enabled for MQTT
 
+The collector publishes discovery on each successful MQTT connection and when
+Home Assistant announces that it is online. It retries initial network errors
+after 10 seconds. After a disconnect, Paho backs off from 1 to 10 seconds.
+The first sensor sample follows discovery.
+
 It currently logs the following data:
 
 - CPU usage

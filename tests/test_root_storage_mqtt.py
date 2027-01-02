@@ -39,7 +39,7 @@ class StorageMQTTTest(unittest.TestCase):
         globals_patch = patch.multiple(
             app, sensors=sensors, settings=self.config, discovered_storage=set(),
             mqttClient=self.client, devicename="pi", deviceNameDisplay="Pi",
-            poll_interval=60,
+            poll_interval=60, ha_status="homeassistant",
             deviceManufacturer="Test", deviceModel="Pi 4", isDockerized=False, create=True,
         )
         self.addCleanup(globals_patch.stop)
@@ -61,6 +61,39 @@ class StorageMQTTTest(unittest.TestCase):
         self.assertEqual(msg["qos"], 1)
         self.assertFalse(msg["retain"])
         return json.loads(msg["payload"])
+
+    def test_discovery_once_per_successful_connection(self):
+        app.discovered_storage.add("root_read_only")
+        for code in (0, 3, 0):
+            self.client.reset_mock()
+            app.on_connect(self.client, None, {}, code)
+            if code:
+                self.client.publish.assert_not_called()
+                continue
+            self.assertEqual(len(self.messages()), 3)
+            self.assertIn("homeassistant/binary_sensor/pi/root_read_only/config", self.discoveries())
+            self.assertEqual(self.client.publish.call_args_list.count(
+                call("system-sensors/sensor/pi/availability", "online", retain=True)), 1)
+            self.client.subscribe.assert_any_call("homeassistant/status")
+
+    def test_retained_status_does_not_duplicate_discovery(self):
+        app.on_message(self.client, None, Mock(payload=b"online", retain=True))
+        self.client.publish.assert_not_called()
+        app.on_message(self.client, None, Mock(payload=b"online", retain=False))
+        self.assertEqual(len(self.discoveries()), 2)
+
+    @patch("system_sensors.time.sleep")
+    def test_initial_network_retries_and_paho_backoff(self, sleep):
+        self.client.connect.side_effect = [ConnectionRefusedError(), OSError(), 0]
+        self.client.is_connected.side_effect = [False, True]
+        self.client.loop.return_value = app.mqtt.MQTT_ERR_SUCCESS
+        with self.assertLogs(level="WARNING"):
+            app.connect_mqtt(self.client, "broker", 1883)
+        self.client.loop.assert_called_once_with(timeout=1)
+        self.client.reconnect_delay_set.assert_called_once_with(min_delay=1, max_delay=10)
+        self.assertEqual(self.client.connect.call_args_list, [call("broker", 1883)] * 3)
+        self.assertEqual(sleep.call_args_list, [call(10), call(10)])
+        self.client.publish.assert_not_called()
 
     def test_example_config_and_defaults_are_opt_in(self):
         example = yaml.safe_load((SRC / "settings_example.yaml").read_text())
@@ -227,7 +260,7 @@ class StorageMQTTTest(unittest.TestCase):
         app.update_sensors()
         self.client.publish.return_value.rc = app.mqtt.MQTT_ERR_QUEUE_SIZE
         with self.assertLogs(level="WARNING"):
-            app.on_message(self.client, None, Mock(payload=b"online"))
+            app.on_message(self.client, None, Mock(payload=b"online", retain=False))
         self.client.reset_mock()
         self.client.publish.return_value.rc = app.mqtt.MQTT_ERR_SUCCESS
         app.update_sensors()
